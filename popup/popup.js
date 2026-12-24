@@ -15,7 +15,23 @@ const playbackModes = [
 ];
 function message(type, payload = {}) { return chrome.runtime.sendMessage({ type, ...payload }); }
 function clear(node) { node.replaceChildren(); }
-function showNotice(text = "", kind = "", hideAfter = 0, diagnostic = null) { clearTimeout(state.noticeTimer); state.noticeTimer = null; state.lastDiagnostic = diagnostic; elements.notice.hidden = !text; elements.noticeText.textContent = text; elements.notice.className = `notice ${kind}`; elements.diagnostic.hidden = !text || !diagnostic; if (text && hideAfter) state.noticeTimer = setTimeout(() => { state.noticeTimer = null; showNotice(); }, hideAfter); }
+const noticeClose = document.querySelector("#notice-close");
+noticeClose.innerHTML = icon("close");
+noticeClose.addEventListener("click", () => showNotice());
+
+function showNotice(text = "", kind = "", hideAfter = 0, diagnostic = null) {
+  clearTimeout(state.noticeTimer);
+  state.noticeTimer = null;
+  state.lastDiagnostic = diagnostic;
+  elements.notice.hidden = !text;
+  elements.noticeText.textContent = text;
+  elements.noticeText.title = text;
+  elements.noticeText.scrollTop = 0;
+  elements.notice.className = `notice ${kind}`;
+  elements.diagnostic.hidden = !text || !diagnostic;
+  noticeClose.hidden = kind === "loading";
+  if (text && hideAfter) state.noticeTimer = setTimeout(() => showNotice(), hideAfter);
+}
 /**
  * Shows a playback error banner.
  *
@@ -25,7 +41,11 @@ function showNotice(text = "", kind = "", hideAfter = 0, diagnostic = null) { cl
  * message itself changes.
  */
 function showPlaybackError(message, hideAfter, code = "PLAYBACK_FAILED") {
-  if (!message) { state.errorShownFor = ""; showNotice(); return; }
+  if (!message) {
+    if (state.errorShownFor && elements.noticeText.textContent === state.errorShownFor) showNotice();
+    state.errorShownFor = "";
+    return;
+  }
   if (state.errorShownFor === message) return;
   state.errorShownFor = message;
   const song = state.player?.currentSong;
@@ -33,8 +53,8 @@ function showPlaybackError(message, hideAfter, code = "PLAYBACK_FAILED") {
 }
 function showError(error, fallback = "操作失败") { const defaults = { LOGIN_EXPIRED: "QQ 音乐登录已失效，请重新登录", NETWORK: "网络连接失败，请检查网络后重试", NO_PERMISSION: "当前账号无播放权限", NO_COPYRIGHT: "歌曲因版权限制暂不可播放", PLAY_URL: "播放地址获取失败", PLAYBACK_FAILED: "音频加载失败", QUEUE_BOUNDARY: "已经是队列的最后一首了" }; const message = !error?.message || error.message === "网络请求失败" ? defaults[error?.error] || fallback : error.message; if (error?.error === "LOGIN_EXPIRED") showLoginView(); state.errorShownFor = ""; const song = state.player?.currentSong; showNotice(message, "", 0, { code: error?.error || "UNKNOWN", songId: song?.mid || song?.id || "", title: song?.title || "" }); }
 function closeAccountMenu() { elements.accountMenu.hidden = true; elements.account.setAttribute("aria-expanded", "false"); }
-function showLoginView() { elements.login.hidden = false; elements.music.hidden = true; elements.accountWrap.hidden = true; closeAccountMenu(); }
-function showMusicView() { elements.login.hidden = true; elements.music.hidden = false; elements.accountWrap.hidden = false; }
+function showLoginView() { setQueueOpen(false); queueButton.disabled = true; elements.login.hidden = false; elements.music.hidden = true; elements.accountWrap.hidden = true; closeAccountMenu(); }
+function showMusicView() { queueButton.disabled = !state.player?.queue?.length; elements.login.hidden = true; elements.music.hidden = false; elements.accountWrap.hidden = false; }
 function diagnosticText() { const detail = state.lastDiagnostic || {}; const song = detail.title ? `《${detail.title}》` : "无当前歌曲"; return [`QQ Music Mini 诊断信息`, `错误：${detail.code || "UNKNOWN"}`, `歌曲：${song}`, `歌曲 ID：${detail.songId || "-"}`, `时间：${new Date().toISOString()}`].join("\n"); }
 async function copyDiagnostic() { const text = diagnosticText(); try { await navigator.clipboard.writeText(text); showNotice("诊断信息已复制", "info", 2500); } catch (error) { showNotice(text, "", 0, state.lastDiagnostic); } }
 function renderAccount(user = {}) { const name = String(user.nickname || "QQ 音乐账号"); elements.accountName.textContent = name; elements.accountId.textContent = user.musicid ? `QQ 音乐 ID：${user.musicid}` : "已登录"; elements.accountAvatar.style.backgroundImage = user.avatar ? `url("${user.avatar}")` : ""; elements.accountAvatar.textContent = user.avatar ? "" : (name.trim().charAt(0) || "Q"); }
@@ -58,7 +78,7 @@ function relativeLuminance(rgb) { const values = rgb.map((channel) => channel <=
 function whiteContrast(h, s, l) { const luminance = relativeLuminance(hslToRgb(h, s, l)); return (1.05) / (luminance + 0.05); }
 function applyTheme(theme = defaultTheme) { const root = document.documentElement; root.style.setProperty("--green", theme.accent); root.style.setProperty("--green-dark", theme.dark); root.style.setProperty("--green-wash", theme.wash); }
 async function sampleCoverColor(url) {
-  const response = await fetch(url, { credentials: "omit", cache: "force-cache" });
+  const response = await fetch(url, { credentials: "omit", cache: "force-cache", signal: AbortSignal.timeout(10000) });
   if (!response.ok) throw new Error(`cover request failed: ${response.status}`);
   const bitmap = await createImageBitmap(await response.blob());
   const canvas = document.createElement("canvas"); canvas.width = 32; canvas.height = 32;
@@ -94,7 +114,72 @@ function updateThemeFromCover(url) {
   }).catch(() => { if (requestId === themeState.requestId) applyTheme(); });
 }
 function formatTime(seconds) { const value = Math.max(0, Math.floor(Number(seconds) || 0)); return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, "0")}`; }
-function renderPlayer(player) {
+const queueButton = document.querySelector("#queue-button");
+const queuePanel = document.querySelector("#queue-panel");
+const queueContent = document.querySelector("#queue-content");
+const queueBack = document.querySelector("#queue-back");
+queueBack.innerHTML = icon("back");
+queueButton.innerHTML = icon("queue");
+elements.playerCover.innerHTML = icon("note");
+elements.account.insertAdjacentHTML("beforeend", icon("down"));
+for (const button of document.querySelectorAll(".nav-button")) {
+  button.insertAdjacentHTML("afterbegin", icon(button.dataset.tab));
+}
+let displayedQueue = null;
+let displayedIndex = -1;
+
+function setQueueOpen(open) {
+  queuePanel.hidden = !open;
+  queueButton.setAttribute("aria-expanded", String(open));
+  elements.content.inert = open;
+  document.querySelector(".nav").inert = open;
+  if (open) {
+    renderQueue(state.player);
+    queueBack.focus();
+  } else {
+    displayedQueue = null;
+    queueContent.replaceChildren();
+  }
+}
+
+function renderQueue({ queue, currentIndex }) {
+  const changed = !displayedQueue || queue.length !== displayedQueue.length ||
+    queue.some((song, i) => (song.mid || song.id) !== (displayedQueue[i].mid || displayedQueue[i].id));
+  if (changed) {
+    displayedQueue = queue;
+    document.querySelector("#queue-count").textContent = queue.length + " 首";
+    queueContent.replaceChildren(renderSongs(queue, ""));
+  }
+  if (!changed && displayedIndex === currentIndex) return;
+  const rows = queueContent.firstElementChild.children;
+  for (const row of queueContent.querySelectorAll(".active")) {
+    row.classList.remove("active");
+    row.setAttribute("aria-current", "false");
+  }
+  displayedIndex = currentIndex;
+  const current = rows[currentIndex];
+  current?.classList.add("active");
+  current?.setAttribute("aria-current", "true");
+  current?.scrollIntoView({ block: "center" });
+}
+
+queueButton.addEventListener("click", () => setQueueOpen(queuePanel.hidden));
+queueBack.addEventListener("click", () => { setQueueOpen(false); queueButton.focus(); });
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !queuePanel.hidden) {
+    event.preventDefault();
+    queueBack.click();
+  }
+});
+
+function renderPlayer(player, progressOnly = false) {
+  if (!progressOnly) {
+    queueButton.disabled = elements.music.hidden || !player?.queue?.length;
+    if (!queuePanel.hidden) {
+      if (queueButton.disabled) setQueueOpen(false);
+      else renderQueue(player);
+    }
+  }
   state.player = player;
   const song = player?.currentSong;
   const songKey = String(song?.mid || song?.id || "");
@@ -109,12 +194,14 @@ function renderPlayer(player) {
   // active highlight — only run when something actually changed.
   const changed = songKey !== state.lastPlayerKey || mode.value !== state.lastPlayerMode || Boolean(player?.playing) !== state.lastPlayerPlaying || (player?.errorMessage || "") !== state.lastPlayerError;
   if (changed) {
+    document.body.classList.toggle("is-playing", Boolean(player?.playing));
     state.lastPlayerKey = songKey;
     state.lastPlayerMode = mode.value;
     state.lastPlayerPlaying = Boolean(player?.playing);
     state.lastPlayerError = player?.errorMessage || "";
     elements.playerTitle.textContent = song?.title || "暂无播放歌曲";
     elements.playerArtist.textContent = song?.artist || "";
+    elements.playerTitle.title = [song?.title, song?.artist].filter(Boolean).join(" · ");
     setCover(elements.playerCover, song?.cover);
     updateThemeFromCover(song?.cover || "");
     elements.mode.innerHTML = icon(mode.icon);
@@ -127,7 +214,7 @@ function renderPlayer(player) {
     const next = document.querySelector('[data-control="next"]');
     if (previous) previous.title = "上一首";
     if (next) next.title = "下一首";
-    document.querySelectorAll(".song-row").forEach((row) => { const active = Boolean(songKey && row.dataset.songKey === songKey); row.classList.toggle("active", active); row.setAttribute("aria-current", active ? "true" : "false"); });
+    elements.content.querySelectorAll(".song-row").forEach((row) => { const active = Boolean(songKey && row.dataset.songKey === songKey); row.classList.toggle("active", active); row.setAttribute("aria-current", active ? "true" : "false"); });
     if (player?.errorMessage) showPlaybackError(player.errorMessage, skippableError(player.errorCode) ? 5000 : 0, player.errorCode); else showPlaybackError("", 0);
   }
   elements.duration.textContent = formatTime(duration);
@@ -211,7 +298,7 @@ function renderPlaylists() {
   playlists.forEach((playlist) => { const row = document.createElement("button"); row.className = "playlist-row"; const cover = document.createElement("span"); cover.className = "cover"; setCover(cover, playlist.cover); const info = document.createElement("span"); info.className = "playlist-info"; const title = document.createElement("strong"); title.textContent = playlist.title; const count = document.createElement("span"); count.textContent = `${playlist.count} 首歌曲`; info.append(title, count); row.append(cover, info); row.addEventListener("click", () => openPlaylist(playlist)); list.append(row); });
   elements.content.append(list);
 }
-async function openPlaylist(playlist) { showNotice("正在加载歌单…", "info"); const result = await message(MessageType.GET_PLAYLIST_DETAIL, { playlist }); if (!result.ok) { showError(result, "歌单加载失败"); return; } showNotice(); state.detail = result.playlist; const songs = state.detail?.songs || []; const total = Number(state.detail?.total || 0); state.detailPaging = { loadingMore: false, total, complete: !songs.length || (total > 0 && songs.length >= total) }; renderPlaylistDetail(); }
+async function openPlaylist(playlist) { showNotice("正在加载歌单…", "loading"); const result = await message(MessageType.GET_PLAYLIST_DETAIL, { playlist }); if (!result.ok) { showError(result, "歌单加载失败"); return; } showNotice(); state.detail = result.playlist; const songs = state.detail?.songs || []; const total = Number(state.detail?.total || 0); state.detailPaging = { loadingMore: false, total, complete: !songs.length || (total > 0 && songs.length >= total) }; renderPlaylistDetail(); }
 function makeDetailHeader(titleText, backLabel, onBack, onPlay) { const header = document.createElement("div"); header.className = "detail-header"; const back = document.createElement("button"); back.innerHTML = icon("back"); back.setAttribute("aria-label", backLabel); back.addEventListener("click", onBack); const title = document.createElement("strong"); title.textContent = titleText; header.append(back, title); if (onPlay) { const play = document.createElement("button"); play.className = "detail-actions"; play.textContent = "播放全部"; play.disabled = false; play.addEventListener("click", onPlay); header.append(play); } return header; }
 function renderPlaylistDetail(scrollTop = 0) {
   clear(elements.content);
@@ -260,7 +347,7 @@ function renderToplists() {
   toplists.forEach((toplist) => { const row = document.createElement("button"); row.className = "playlist-row"; const cover = document.createElement("span"); cover.className = "cover"; setCover(cover, toplist.cover); const info = document.createElement("span"); info.className = "playlist-info"; const title = document.createElement("strong"); title.textContent = toplist.title; const count = document.createElement("span"); count.textContent = toplist.count ? `${toplist.count} 首歌曲` : "查看榜单歌曲"; info.append(title, count); row.append(cover, info); row.addEventListener("click", () => openToplist(toplist)); list.append(row); });
   elements.content.append(list);
 }
-async function openToplist(toplist) { showNotice("正在加载排行榜…", "info"); const result = await message(MessageType.GET_TOPLIST_DETAIL, { toplist }); if (!result.ok) { showError(result, "排行榜加载失败"); return; } showNotice(); state.chartDetail = result.toplist; const songs = state.chartDetail?.songs || []; const total = Number(state.chartDetail?.total || 0); state.chartPaging = { loadingMore: false, total, complete: !songs.length || (total > 0 && songs.length >= total) }; renderToplistDetail(); }
+async function openToplist(toplist) { showNotice("加载排行榜…", "loading"); const result = await message(MessageType.GET_TOPLIST_DETAIL, { toplist }); if (!result.ok) { showError(result, "排行榜加载失败"); return; } showNotice(); state.chartDetail = result.toplist; const songs = state.chartDetail?.songs || []; const total = Number(state.chartDetail?.total || 0); state.chartPaging = { loadingMore: false, total, complete: !songs.length || (total > 0 && songs.length >= total) }; renderToplistDetail(); }
 async function loadMoreToplistSongs() {
   const detail = state.chartDetail;
   const paging = state.chartPaging;
@@ -295,7 +382,7 @@ function makeAlbumRow(album) {
   const info = document.createElement("span"); info.className = "album-info"; const title = document.createElement("strong"); title.textContent = album.name; const sub = document.createElement("span"); sub.textContent = album.artist ? `专辑 · ${album.artist}` : "专辑"; info.append(title, sub); row.append(cover, info);
   row.addEventListener("click", () => openAlbum(album)); return row;
 }
-async function openAlbum(album) { showNotice("正在加载专辑…", "info"); const result = await message(MessageType.GET_ALBUM_SONGS, { album }); if (!result.ok) { showError(result, "专辑歌曲加载失败"); return; } showNotice(); state.albumDetail = { ...result.album, loadingMore: false, complete: !result.album.songs.length || (result.album.total > 0 && result.album.songs.length >= result.album.total) }; renderAlbumDetail(); }
+async function openAlbum(album) { showNotice("正在加载专辑…", "loading"); const result = await message(MessageType.GET_ALBUM_SONGS, { album }); if (!result.ok) { showError(result, "专辑歌曲加载失败"); return; } showNotice(); state.albumDetail = { ...result.album, loadingMore: false, complete: !result.album.songs.length || (result.album.total > 0 && result.album.songs.length >= result.album.total) }; renderAlbumDetail(); }
 async function loadMoreAlbumSongs() {
   const detail = state.albumDetail;
   if (!detail || detail.loadingMore || detail.complete) return;
@@ -331,7 +418,7 @@ function renderAlbumDetail(scrollTop = 0) {
   elements.content.scrollTop = scrollTop;
   bindContentScroll(() => { if (elements.content.scrollTop + elements.content.clientHeight >= elements.content.scrollHeight - 80) loadMoreAlbumSongs(); });
 }
-async function openSinger(singer) { showNotice("正在加载歌手歌曲…", "info"); const result = await message(MessageType.GET_SINGER_SONGS, { singer }); if (!result.ok) { showError(result, "歌手歌曲加载失败"); return; } showNotice(); state.singerDetail = { ...result.singer, loadingMore: false, complete: !result.singer.songs.length || (result.singer.total > 0 && result.singer.songs.length >= result.singer.total) }; renderSingerDetail(); }
+async function openSinger(singer) { showNotice("加载歌手歌曲…", "loading"); const result = await message(MessageType.GET_SINGER_SONGS, { singer }); if (!result.ok) { showError(result, "歌手歌曲加载失败"); return; } showNotice(); state.singerDetail = { ...result.singer, loadingMore: false, complete: !result.singer.songs.length || (result.singer.total > 0 && result.singer.songs.length >= result.singer.total) }; renderSingerDetail(); }
 async function loadMoreSingerSongs() {
   const detail = state.singerDetail;
   if (!detail || detail.loadingMore || detail.complete) return;
@@ -376,12 +463,27 @@ function renderSearch(scrollTop = 0) {
   clear(elements.content); const form = document.createElement("form"); form.className = "search-form"; const input = document.createElement("input"); input.placeholder = "搜索歌曲、歌手或专辑"; input.value = state.searchKeyword; input.setAttribute("aria-label", "搜索歌曲、歌手或专辑"); const submit = document.createElement("button"); submit.textContent = "搜索"; form.append(input, submit);
   form.addEventListener("submit", async (event) => {
     event.preventDefault(); const keyword = input.value.trim(); if (!keyword) return;
-    const requestId = ++state.searchRequestId; showNotice("正在搜索…", "info");
+    const requestId = ++state.searchRequestId; showNotice("正在搜索…", "loading");
     await new Promise((resolve) => setTimeout(resolve, 220));
     if (requestId !== state.searchRequestId) return;
     const cached = state.searchCache.get(keyword);
     if (cached) { state.searchKeyword = keyword; state.searchResults = [...cached.songs]; state.singerResults = [...cached.singers]; state.albumResults = [...cached.albums]; state.searchPaging = cached.searchPaging ? { ...cached.searchPaging, loadingMore: false, complete: !cached.songs.length || (cached.searchPaging.total > 0 && cached.songs.length >= cached.searchPaging.total) } : null; state.singerDetail = null; state.albumDetail = null; showNotice(); renderSearch(); return; }
-    const result = await message(MessageType.SEARCH_SONGS, { keyword });
+    let timer;
+    let result;
+    try {
+      result = await Promise.race([
+        message(MessageType.SEARCH_SONGS, { keyword }),
+        new Promise(resolve => {
+          timer = setTimeout(() => resolve({ ok: false, error: "NETWORK", message: "搜索超时，请重试" }), 12000);
+        })
+      ]);
+      if (!result) throw new Error("No search response");
+    } catch {
+      if (requestId === state.searchRequestId) showNotice("搜索连接中断，请重试");
+      return;
+    } finally {
+      clearTimeout(timer);
+    }
     if (requestId !== state.searchRequestId) return;
     if (!result.ok) { showError(result, "搜索失败"); return; }
     const songs = uniqueSongs(result.songs || []); const singers = result.singers || []; const albums = result.albums || [];
@@ -398,9 +500,19 @@ function renderSearch(scrollTop = 0) {
   elements.content.append(songSection); elements.content.scrollTop = scrollTop;
   if (state.searchPaging) bindContentScroll(() => { if (elements.content.scrollTop + elements.content.clientHeight >= elements.content.scrollHeight - 80) loadMoreSearchSongs(); });
 }
-function renderTab() { document.querySelectorAll(".nav-button").forEach((button) => button.classList.toggle("active", button.dataset.tab === state.tab)); if (state.tab === "liked") renderLiked(); if (state.tab === "playlists") renderPlaylists(); if (state.tab === "charts") renderToplists(); if (state.tab === "search") renderSearch(); }
+function renderTab() {
+  document.querySelectorAll(".nav-button").forEach((button) => {
+    const active = button.dataset.tab === state.tab;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+  if (state.tab === "liked") renderLiked();
+  if (state.tab === "playlists") renderPlaylists();
+  if (state.tab === "charts") renderToplists();
+  if (state.tab === "search") renderSearch();
+}
 async function loadLibrary(requestId = state.viewRequestId) { const result = await message(MessageType.GET_LIBRARY); if (requestId !== state.viewRequestId) return; if (!result.ok) throw result; state.library = result.library; const liked = state.library?.liked || []; const likedTotal = Number(state.library?.likedTotal || 0); state.likedPaging = { loadingMore: false, total: likedTotal, complete: !liked.length || (likedTotal > 0 && liked.length >= likedTotal) }; renderAccount(state.library?.user); renderTab(); }
-async function loadToplists() { showNotice("正在加载排行榜…", "info"); const result = await message(MessageType.GET_TOPLISTS); if (!result.ok) { showError(result, "排行榜加载失败"); return; } state.toplists = result.toplists || []; showNotice(); renderToplists(); }
+async function loadToplists() { showNotice("加载排行榜…", "loading"); const result = await message(MessageType.GET_TOPLISTS); if (!result.ok) { showError(result, "排行榜加载失败"); return; } state.toplists = result.toplists || []; showNotice(); renderToplists(); }
 async function startLogin() { const requestId = ++state.viewRequestId; clearTimeout(state.poll); state.poll = null; showLoginView(); showNotice(); elements.qr.hidden = true; const result = await message(MessageType.LOGIN_START); if (requestId !== state.viewRequestId || result?.status === "superseded") return; if (!result?.ok) { showError(result, "登录失败，请重新尝试"); return; } elements.qrImage.src = result.imageUrl; elements.qr.hidden = false; elements.qrStatus.textContent = "请使用 QQ 扫码登录"; state.poll = setTimeout(() => checkLogin(requestId), 2500); }
 async function checkLogin(requestId) { try { const result = await message(MessageType.LOGIN_STATUS); if (requestId !== state.viewRequestId || result?.status === "superseded") return; if (!result?.ok) { showError(result, "登录失败，请重新尝试"); return; } if (result.status === "waiting" || result.status === "scanned") { if (result.status === "scanned") elements.qrStatus.textContent = "已扫码，请在手机上确认"; state.poll = setTimeout(() => checkLogin(requestId), 2500); return; } if (result.status === "expired") { elements.qrStatus.textContent = "二维码已失效，请重新获取"; return; } if (result.status === "done") { state.poll = null; const viewId = ++state.viewRequestId; showMusicView(); renderStartupSkeleton(); try { await loadLibrary(viewId); if (viewId === state.viewRequestId) showMusicView(); } catch (error) { if (viewId === state.viewRequestId) showError(error, "曲库加载失败"); } } } catch (error) { if (requestId === state.viewRequestId) showError(error, "登录失败，请重新尝试"); } }
 document.querySelectorAll(".nav-button").forEach((button) => button.addEventListener("click", () => { state.searchRequestId += 1; state.tab = button.dataset.tab; state.detail = null; state.detailPaging = null; state.chartDetail = null; state.chartPaging = null; state.singerDetail = null; state.albumDetail = null; showNotice(); renderTab(); if (state.tab === "charts" && state.toplists === null) loadToplists(); }));
@@ -415,5 +527,10 @@ elements.mode.addEventListener("click", async () => { const currentIndex = Math.
 elements.progress.addEventListener("input", () => { state.seeking = true; const currentTime = Number(elements.progress.value) || 0; elements.currentTime.textContent = formatTime(currentTime); const duration = Number(elements.progress.max) || 0; elements.progress.style.setProperty("--progress", duration > 0 ? `${currentTime / duration * 100}%` : "0%"); });
 elements.progress.addEventListener("change", async () => { const result = await message(MessageType.SEEK, { position: Number(elements.progress.value) || 0 }); state.seeking = false; if (!result?.ok) { showError(result, "暂时无法调整播放进度"); renderPlayer(state.player); return; } renderPlayer({ ...state.player, currentTime: result.currentTime, duration: result.duration }); });
 elements.brand.innerHTML = icon("music3Fill"); document.querySelector('[data-control="previous"]').innerHTML = icon("previous"); document.querySelector('[data-control="next"]').innerHTML = icon("next");
-chrome.runtime.onMessage.addListener((message) => { if (message.type === MessageType.PLAYER_STATE_CHANGED) renderPlayer(message.state); });
+chrome.runtime.onMessage.addListener((message) => {
+  if (message.type === MessageType.PLAYER_STATE_CHANGED) renderPlayer(message.state);
+  if (message.type === MessageType.PLAYER_PROGRESS && state.player) {
+    renderPlayer({ ...state.player, currentTime: message.currentTime, duration: message.duration }, true);
+  }
+});
 (async () => { const requestId = ++state.viewRequestId; const player = await message(MessageType.GET_PLAYER_STATE); if (requestId !== state.viewRequestId) return; renderPlayer(player.state); const restoredSong = Boolean(player.state?.currentSong); showMusicView(); renderStartupSkeleton(); try { await loadLibrary(requestId); if (requestId === state.viewRequestId) { showMusicView(); if (restoredSong && !player.state.playing) showNotice("已恢复上次播放状态，点击播放继续", "info", 3500); } } catch (error) { if (requestId === state.viewRequestId) showError(error, "曲库加载失败"); } })();

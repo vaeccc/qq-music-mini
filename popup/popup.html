@@ -21,7 +21,7 @@
           </div>
         </div>
       </header>
-      <div id="notice" class="notice" role="status" hidden><span id="notice-text"></span><button id="diagnostic-button" class="diagnostic-button" type="button" hidden>诊断</button></div>
+      <div id="notice" class="notice" role="status" hidden><span id="notice-text"></span><button id="diagnostic-button" class="diagnostic-button" type="button" hidden>诊断</button><button id="notice-close" type="button" aria-label="关闭提示" title="关闭提示"></button></div>
       <section id="login-view" class="login-view" hidden>
         <p>登录后查看你的音乐和歌单。</p>
         <button id="login-button" class="primary">登录 QQ 音乐</button>
@@ -32,6 +32,10 @@
         </div>
       </section>
       <section id="music-view" class="music-view" hidden>
+        <section id="queue-panel" aria-label="当前播放列表" hidden>
+          <div class="detail-header"><button id="queue-back" aria-label="返回"></button><strong id="queue-title">当前播放列表</strong><span id="queue-count"></span></div>
+          <div id="queue-content" class="content"></div>
+        </section>
         <nav class="nav" aria-label="主导航">
           <button class="nav-button active" data-tab="liked">我喜欢</button>
           <button class="nav-button" data-tab="playlists">歌单</button>
@@ -42,13 +46,14 @@
       </section>
     </main>
     <footer id="mini-player" class="mini-player">
-      <div id="player-cover" class="player-cover" aria-hidden="true">♪</div>
+      <div id="player-cover" class="player-cover" aria-hidden="true"></div>
       <div class="now-playing"><strong id="player-title">暂无播放歌曲</strong><span id="player-artist"></span></div>
       <div class="player-controls" aria-label="播放器控制">
         <button id="mode-button" aria-label="播放模式：顺序播放" title="顺序播放"></button>
         <button data-control="previous" aria-label="上一首" title="上一首"></button>
         <button id="toggle-button" data-control="toggle" aria-label="播放" title="播放"></button>
         <button data-control="next" aria-label="下一首" title="下一首"></button>
+        <button id="queue-button" title="当前播放列表" aria-label="当前播放列表" aria-controls="queue-panel" aria-expanded="false" disabled></button>
       </div>
       <div class="progress-row">
         <span id="player-current-time">0:00</span>

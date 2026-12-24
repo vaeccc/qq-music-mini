@@ -22,6 +22,25 @@ function changeCredential(generation, change) {
 let offscreenCreating = null;
 let offscreenReady = false;
 let playRequestId = 0;
+let failedRequestId = -1;
+let failedTracks = new Set();
+
+// play() rejection and the media error event may report the same failure.
+async function handleAudioFailure(id, mediaError) {
+  if (id !== playRequestId || failedRequestId === id) return { ok: true, discarded: true };
+  failedRequestId = id;
+  const { queue, currentIndex, currentSong } = playerState;
+  failedTracks.add(currentIndex);
+  const network = mediaError === 2; // MediaError.MEDIA_ERR_NETWORK
+  const next = network ? -1 : getNextQueueIndex(queue, currentIndex, 1, { failed: true, excluded: failedTracks });
+  const code = network ? ErrorCode.NETWORK : ErrorCode.PLAYBACK_FAILED;
+  const diagnostic = describePlaybackError({ code }, currentSong, next >= 0);
+  Object.assign(playerState, { playing: false, errorCode: code, errorMessage: diagnostic.message });
+  await publishState();
+  if (id !== playRequestId) return { ok: true, discarded: true };
+  if (next >= 0) return playQueueSong(queue, next, failedTracks);
+  return { ok: false, error: code, message: diagnostic.message };
+}
 // Indices of the tracks played so far in shuffle mode, used by "previous".
 const shuffleHistory = [];
 let shuffleQueueKey = "";
@@ -249,6 +268,7 @@ async function playQueueSong(queue, index, excluded = new Set()) {
   }
   let cursor = index;
   const skipped = new Set(excluded);
+  failedTracks = skipped;
   let lastDiagnostic = null;
 
   while (cursor >= 0 && cursor < queue.length) {
@@ -274,6 +294,7 @@ async function playQueueSong(queue, index, excluded = new Set()) {
       playerState.errorCode = diagnostic.code;
       playerState.errorMessage = diagnostic.message;
       await publishState();
+      if (requestId !== playRequestId) return { ok: true, discarded: true };
       if (nextIndex >= 0) {
         cursor = nextIndex;
         continue;
@@ -287,21 +308,7 @@ async function playQueueSong(queue, index, excluded = new Set()) {
     // and a rejection caused by that newer request must not be read as a
     // failure of the current track.
     if (requestId !== playRequestId) return { ok: true, discarded: true };
-    if (!result?.ok) {
-      skipped.add(cursor);
-      const nextIndex = getNextQueueIndex(queue, cursor, 1, { failed: true, excluded: skipped });
-      const diagnostic = describePlaybackError({ code: ErrorCode.PLAYBACK_FAILED }, song, nextIndex >= 0);
-      lastDiagnostic = diagnostic;
-      playerState.playing = false;
-      playerState.errorCode = diagnostic.code;
-      playerState.errorMessage = diagnostic.message;
-      await publishState();
-      if (nextIndex >= 0) {
-        cursor = nextIndex;
-        continue;
-      }
-      return { ok: false, error: diagnostic.code, message: diagnostic.message };
-    }
+    if (!result?.ok) return handleAudioFailure(requestId, result?.mediaError);
     rememberShuffleIndex(cursor);
     return { ok: true, state: playerState };
   }
@@ -333,6 +340,7 @@ async function move(offset, options = {}) {
 
 async function resumeCurrentSong() {
   await initialize();
+  if (playerState.errorCode === ErrorCode.NETWORK && playerState.currentSong) return playQueueSong(playerState.queue, playerState.currentIndex);
   // Song-specific failures can be skipped; login and network failures retry the current song.
   if (playerState.errorMessage && skippablePlaybackErrors.has(playerState.errorCode)) return move(1);
   const playback = await sendToPlayer({ type: MessageType.GET_PLAYBACK_STATUS });
@@ -373,29 +381,24 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message.event === PlayerEvent.PROGRESS) {
         playerState.currentTime = Number(message.currentTime) || 0;
         playerState.duration = Number(message.duration) || 0;
-        chrome.runtime.sendMessage({ type: MessageType.PLAYER_STATE_CHANGED, state: playerState }).catch(() => undefined);
+        chrome.runtime.sendMessage({ type: MessageType.PLAYER_PROGRESS, currentTime: playerState.currentTime, duration: playerState.duration }).catch(() => undefined);
         sendResponse({ ok: true });
         return;
       }
-      let errorAdvance = null;
-      if (message.event === PlayerEvent.PLAYING) playerState.playing = true;
-      if (message.event === PlayerEvent.PAUSED || message.event === PlayerEvent.ERROR || message.event === PlayerEvent.ENDED) playerState.playing = false;
       if (message.event === PlayerEvent.ERROR) {
-        const excluded = new Set([playerState.currentIndex]);
-        const nextIndex = getNextQueueIndex(playerState.queue, playerState.currentIndex, 1, { failed: true, excluded });
-        const diagnostic = describePlaybackError({ code: ErrorCode.PLAYBACK_FAILED }, playerState.currentSong, nextIndex >= 0);
-        playerState.errorCode = diagnostic.code;
-        playerState.errorMessage = diagnostic.message;
-        if (nextIndex >= 0) errorAdvance = { nextIndex, excluded };
+        sendResponse(await handleAudioFailure(playRequestId, message.mediaError));
+        return;
       }
+      if (message.event === PlayerEvent.PLAYING) playerState.playing = true;
+      if (message.event === PlayerEvent.PAUSED || message.event === PlayerEvent.ENDED) playerState.playing = false;
+      const eventId = playRequestId;
       await publishState();
-      if (message.event === PlayerEvent.ENDED) {
+      if (eventId === playRequestId && message.event === PlayerEvent.ENDED) {
         const advanced = await move(1, { automatic: true });
         // In ORDER mode the queue ends here: the player already sits paused on
         // the last track, so surface that state instead of freezing silently.
         if (!advanced?.ok && advanced?.error === "QUEUE_BOUNDARY") await publishState();
       }
-      if (errorAdvance) await playQueueSong(playerState.queue, errorAdvance.nextIndex, errorAdvance.excluded);
       sendResponse({ ok: true });
       return;
     }
@@ -526,7 +529,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (result?.ok) {
         playerState.currentTime = Number(result.currentTime) || 0;
         playerState.duration = Number(result.duration) || 0;
-        chrome.runtime.sendMessage({ type: MessageType.PLAYER_STATE_CHANGED, state: playerState }).catch(() => undefined);
+        chrome.runtime.sendMessage({ type: MessageType.PLAYER_PROGRESS, currentTime: playerState.currentTime, duration: playerState.duration }).catch(() => undefined);
       }
       sendResponse(result);
       return;

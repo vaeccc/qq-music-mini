@@ -9,8 +9,6 @@ const PRIMARY_SEARCH_TIMEOUT_MS = 6000;
 // fcg_play_single_song.fcg silently truncates a request to 50 song ids, so the
 // toplist fallback has to be requested in chunks to keep every track.
 const SONG_DETAIL_CHUNK_SIZE = 50;
-// How many per-song detail lookups may be in flight at once.
-const DETAIL_LOOKUP_BATCH_SIZE = 4;
 // Codes that mean "the credential itself is rejected" rather than "the request failed".
 const LOGIN_REJECTED_CODES = new Set([1000, 10004, 104400, 104401]);
 // The album APIs answer 104400 for an album that does not exist, which is the
@@ -97,7 +95,7 @@ function normalizeSong(raw = {}) {
     mid: valueAt(raw, ["mid", "songmid", "songMid", "song_mid"]),
     mediaMid: valueAt(raw, ["file.media_mid", "file.mediaMid", "strMediaMid", "media_mid"]),
     title: valueAt(raw, ["name", "songname", "title"]),
-    artist: artists || "未知歌手",
+    artist: artists || raw.singername || raw.singerName || "未知歌手",
     album: valueAt(raw, ["album.name", "albumname", "albumName"]),
     albumMid,
     cover: String(valueAt(raw, ["cover", "picurl", "picUrl"], albumMid ? `https://y.gtimg.cn/music/photo_new/T002R300x300M000${albumMid}.jpg` : "")).replace(/^http:/, "https:"),
@@ -289,7 +287,7 @@ async function getJson(url, context) {
   try {
     // The same endpoints answer differently depending on the UA, so every
     // request identifies itself the same way.
-    response = await fetch(url, { credentials: "include", headers: { "user-agent": WEB_UA } });
+    response = await fetch(url, { credentials: "include", signal: AbortSignal.timeout(15000), headers: { "user-agent": WEB_UA } });
   } catch (error) {
     console.error("QQ Music request failed", context, error);
     throw new QQMusicError(ErrorCode.NETWORK, "网络请求失败");
@@ -397,17 +395,21 @@ async function resolveSongsById(rawSongs, credential) {
   return collected.map(normalizeSong).filter((song) => song.mid);
 }
 
-async function searchWithSmartbox(keyword, credential) {
+async function suggestions(keyword) {
   const url = new URL("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg");
   url.searchParams.set("key", keyword);
   url.searchParams.set("format", "json");
-  const response = await fetch(url, { credentials: "include" });
+  const response = await fetch(url, { credentials: "include", signal: AbortSignal.timeout(6500) });
   if (!response.ok) throw new QQMusicError(ErrorCode.NETWORK, "网络请求失败", { status: response.status });
   const data = await response.json();
   if (Number(data?.code) !== 0) throw new QQMusicError(ErrorCode.NETWORK, "网络请求失败", { code: data?.code });
   const briefSongs = (data?.data?.song?.itemlist || []).map(normalizeSong).filter((song) => song.mid);
   const singers = (data?.data?.singer?.itemlist || []).map(normalizeSinger).filter((singer) => singer.mid);
   const albums = (data?.data?.album?.itemlist || []).map(normalizeAlbum).filter((album) => album.mid);
+  return { briefSongs, singers, albums };
+}
+
+async function fallbackSearch(keyword, credential, { briefSongs, singers, albums }) {
   const normalizedKeyword = keyword.replace(/\s+/g, "").toLowerCase();
   const exactSinger = singers.find((singer) => singer.name.replace(/\s+/g, "").toLowerCase() === normalizedKeyword);
   if (exactSinger) {
@@ -425,29 +427,8 @@ async function searchWithSmartbox(keyword, credential) {
       console.warn("QQ Music exact singer search failed", exactSinger.mid, error);
     }
   }
-  // smartbox only returns `mid`; the full record (and with it media_mid) has to
-  // be fetched per song. Requests are issued in small waves to stay polite.
-  const songs = [];
-  for (let start = 0; start < briefSongs.length; start += DETAIL_LOOKUP_BATCH_SIZE) {
-    const batch = briefSongs.slice(start, start + DETAIL_LOOKUP_BATCH_SIZE);
-    const detailed = await Promise.all(batch.map(async (song) => {
-      try {
-        const detailResponse = await musicu({
-          req_0: {
-            module: "music.pf_song_detail_svr",
-            method: "get_song_detail_yqq",
-            param: { song_mid: song.mid }
-          }
-        }, credential);
-        const detail = checkResponse(detailResponse.req_0, "song-detail");
-        return normalizeSong(detail?.track_info || song);
-      } catch (error) {
-        console.warn("QQ Music song detail lookup failed", song.mid, error);
-        return song;
-      }
-    }));
-    songs.push(...detailed);
-  }
+  // getPlayUrl resolves missing media IDs only when a song is selected.
+  const songs = briefSongs;
   // A keyword that names an album returns no songs from smartbox, only the
   // albums. Listing their tracks keeps the song section useful and gives the
   // album entries their release titles.
@@ -472,37 +453,24 @@ export async function searchSongs(keyword, credential) {
     t: 0, aggr: 1, lossless: 0, flag_qc: 0, ct: 24, qqmusic_ver: 1298,
     inCharset: "utf8", outCharset: "utf-8", notice: 0, platform: "yqq.json", needNewCode: 0
   }).forEach(([key, value]) => url.searchParams.set(key, String(value)));
+  const extra = suggestions(keyword).catch(() => null);
+  let songs = [];
   try {
-    const quickResponse = await fetch(url, { credentials: "include", signal: AbortSignal.timeout(PRIMARY_SEARCH_TIMEOUT_MS) });
-    if (!quickResponse.ok) return searchWithSmartbox(keyword, credential);
-    const data = await quickResponse.json();
-    if (Number(data?.code) !== 0) {
-      console.error("QQ Music search returned error", data?.code);
-      return searchWithSmartbox(keyword, credential);
+    const response = await fetch(url, { credentials: "include", signal: AbortSignal.timeout(PRIMARY_SEARCH_TIMEOUT_MS) });
+    const data = response.ok ? await response.json() : null;
+    if (data && Number(data.code) === 0) {
+      songs = (data.data?.song?.list || data.song?.list || []).map(normalizeSong).filter(song => song.mid);
     }
-    const songs = (data?.data?.song?.list || data?.song?.list || []).map(normalizeSong).filter((song) => song.mid);
-    if (!songs.length) return searchWithSmartbox(keyword, credential);
-    let singers = [];
-    let albums = [];
-    try {
-      const singerUrl = new URL("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg");
-      singerUrl.searchParams.set("key", keyword);
-      singerUrl.searchParams.set("format", "json");
-      const singerResponse = await fetch(singerUrl, { credentials: "include", signal: AbortSignal.timeout(15000) });
-      if (singerResponse.ok) {
-        const singerData = await singerResponse.json();
-        singers = (singerData?.data?.singer?.itemlist || []).map(normalizeSinger).filter((singer) => singer.mid);
-        albums = (singerData?.data?.album?.itemlist || []).map(normalizeAlbum).filter((album) => album.mid);
-      }
-    } catch (error) {
-      // Singer and album suggestions enhance ordinary song search, but must not block it.
-      console.warn("QQ Music singer suggestions failed", error);
-    }
-    return { songs, singers, albums: mergeAlbums(albums, collectAlbumsFromSongs(songs)) };
-  } catch (error) {
-    console.error("QQ Music search failed", error);
-    return searchWithSmartbox(keyword, credential);
+  } catch {
+    // The suggestion endpoint can still supply songs.
   }
+  if (!songs.length) {
+    const info = await extra;
+    if (!info) throw new QQMusicError(ErrorCode.NETWORK, "搜索服务暂时不可用，请重试");
+    return fallbackSearch(keyword, credential, info);
+  }
+  const info = await Promise.race([extra, new Promise(resolve => setTimeout(resolve, 900))]);
+  return { songs, singers: info?.singers || [], albums: mergeAlbums(info?.albums || [], collectAlbumsFromSongs(songs)) };
 }
 
 export async function getSingerSongs(singer, credential, begin = 0) {
@@ -537,7 +505,7 @@ export async function searchAlbums(keyword, credential) {
   const url = new URL("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg");
   url.searchParams.set("key", keyword);
   url.searchParams.set("format", "json");
-  const response = await fetch(url, { credentials: "include" });
+  const response = await fetch(url, { credentials: "include", signal: AbortSignal.timeout(15000) });
   if (!response.ok) throw new QQMusicError(ErrorCode.NETWORK, "网络请求失败", { status: response.status });
   const data = await response.json();
   if (Number(data?.code) !== 0) throw new QQMusicError(ErrorCode.NETWORK, "网络请求失败", { code: data?.code });

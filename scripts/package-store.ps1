@@ -19,6 +19,7 @@ $Files = @(
 )
 
 $Directories = @(
+  "_locales",
   "api",
   "popup",
   "offscreen",

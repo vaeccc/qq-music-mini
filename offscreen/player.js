@@ -117,7 +117,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
       console.error("Audio playback failed", error);
-      sendResponse({ ok: false, error: "PLAYBACK_FAILED", message: "当前歌曲暂不可播放", playbackId });
+      sendResponse({ ok: false, error: "PLAYBACK_FAILED", message: "当前歌曲暂不可播放", mediaError: audio.error?.code, playbackId });
     });
     return true;
   }
